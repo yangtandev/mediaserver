@@ -4,6 +4,10 @@ const PATH = require('path');
 const SPAWN = require('child_process').spawn;
 const EXPRESS = require('express');
 const CORS = require('cors');
+const {
+	rtspAuthority, timelapseCameraKey, timelapsePaths, timelapseVideo,
+	timelapseStatus, startTimelapse, stopTimelapse,
+} = require('./generate-time-lapse');
 const APP = EXPRESS();
 const SERVER = HTTP.createServer(APP);
 const PORT = 3000;
@@ -12,10 +16,31 @@ const BACKUP_PATH = `./ZLMediaKit/release/linux/Debug/www`;
 const CONFIG_PATH = `./ZLMediaKit/release/linux/Debug/www/config/config.json`;
 const MEDIA_SERVER_PATH = './ZLMediaKit/release/linux/Debug/MediaServer';
 const CCTV_DATA_PATH = PATH.join(BACKUP_PATH, 'cctv', 'data');
+const TIMELAPSE_PATH = PATH.join(BACKUP_PATH, 'time-lapse');
 const FFMPEG = require('fluent-ffmpeg');
-const FFMPEG_PATH = '/usr/local/bin/ffmpeg';
-FFMPEG.setFfmpegPath(FFMPEG_PATH);
 const { execFileSync, execSync } = require('child_process');
+const FFMPEG_PATH = findFfmpegForRtsp();
+FFMPEG.setFfmpegPath(FFMPEG_PATH);
+
+function findFfmpegForRtsp() {
+	const preferred = '/usr/local/bin/ffmpeg';
+	for (const binary of [preferred, '/usr/bin/ffmpeg']) {
+		try {
+			const formats = execFileSync(binary, ['-hide_banner', '-formats'], {
+				encoding: 'utf8',
+				timeout: 3000,
+			});
+			// fluent-ffmpeg 2.x expects a single separator after the RTSP format flags.
+			if (/^[ \t]*[D ]E rtsp +\S/m.test(formats)) {
+				if (binary !== preferred) console.log(`[INFO] Using ${binary} for fluent-ffmpeg RTSP support.`);
+				return binary;
+			}
+		} catch {
+			// Try the other installed binary if this one cannot list formats.
+		}
+	}
+	return preferred;
+}
 
 function isNvencSupported() {
 	try {
@@ -253,7 +278,7 @@ function checkSnapshotQuality(imagePath) {
 }
 
 function getRtspHost(url) {
-	return url.split('@').pop().split('/').shift();
+	return rtspAuthority(url);
 }
 
 function getStreamId(url, type) {
@@ -264,8 +289,22 @@ function getStreamId(url, type) {
 	return getRtspHost(url).match(/\d+/g).join('');
 }
 
+function configuredTimelapseUrls() {
+	const clients = CONFIG.timelapseClientList;
+	if (!Array.isArray(clients)) return [];
+	return clients.flatMap(client => Array.isArray(client?.rtspList) ? client.rtspList : [])
+		.filter(url => typeof url === 'string');
+}
+
 function buildCctvCameras() {
 	const cameras = [];
+	const timelapseVideos = new Map();
+	for (const url of configuredTimelapseUrls()) {
+		const key = timelapseCameraKey(url);
+		if (!key || timelapseVideos.has(key)) continue;
+		const video = timelapseVideo(timelapsePaths(url, TIMELAPSE_PATH));
+		if (video) timelapseVideos.set(key, video);
+	}
 
 	CCTV_CLIENT_GROUPS.forEach(({ key, type }) => {
 		(CONFIG[key] || []).forEach((client, clientIndex) => {
@@ -299,6 +338,7 @@ function buildCctvCameras() {
 					livePath: `live/${id}.live.flv`,
 					cover: fileInfo(coverPath, `cctv/data/${id}/cover.jpg`),
 					replay: fileInfo(replayPath, `cctv/data/${id}/replay.mp4`),
+					timelapse: type === 'rtmp' ? null : timelapseVideos.get(timelapseCameraKey(url)) || null,
 					replayMeta,
 					recording: Boolean(CCTV_RECORD_COMMANDS[id]),
 					sourceUrl: url,
@@ -694,6 +734,27 @@ function runProcesses() {
 APP.use(CORS());
 APP.use(EXPRESS.json());
 
+APP.post('/timelapse/status', (req, res) => {
+	const urls = req.body?.urls;
+	if (!Array.isArray(urls)) return res.status(400).json({ error: '缺少攝影機清單' });
+
+	const configured = new Set(configuredTimelapseUrls());
+	res.json(urls.map(url => configured.has(url)
+		? timelapseStatus(timelapsePaths(url, TIMELAPSE_PATH))
+		: { status: 'failed', error: '攝影機尚未儲存到 Timelapse 設定' }));
+});
+
+APP.post('/timelapse/generate', (req, res) => {
+	const url = req.body?.url;
+	if (!configuredTimelapseUrls().includes(url)) {
+		return res.status(404).json({ error: '攝影機尚未儲存到 Timelapse 設定' });
+	}
+
+	const paths = timelapsePaths(url, TIMELAPSE_PATH);
+	if (!paths) return res.status(400).json({ error: '攝影機 RTSP 格式不支援縮時' });
+	res.status(202).json(startTimelapse(paths, CONFIG.framesPerSecond));
+});
+
 APP.get('/cctv/cameras', (req, res) => {
 	try {
 		res.json(buildCctvCameras().map(publicCamera));
@@ -987,6 +1048,7 @@ function cleanupAndExit() {
         shell: true,
     });
 
+	stopTimelapse();
 	Object.keys(CCTV_RECORD_COMMANDS).forEach((id) => {
 		stopTrackedCommand(CCTV_RECORD_COMMANDS, id, 'SIGINT');
 	});

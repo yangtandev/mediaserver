@@ -1,5 +1,6 @@
 const FS = require('fs-extra');
 const path = require('path');
+const { rtspAuthority } = require('./generate-time-lapse');
 const { execFileSync, execSync } = require('child_process');
 
 const IMAGE_PATH = `./ZLMediaKit/release/linux/Debug/www/image`;
@@ -58,7 +59,7 @@ function safeCamId(value) {
 }
 
 function getRtspHost(url) {
-	return url.split('@').pop().split('/').shift();
+	return rtspAuthority(url);
 }
 
 function getStreamId(url) {

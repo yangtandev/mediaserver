@@ -1,11 +1,16 @@
 # Release Notes
 
-## v2.0.0 - 2026-11-02
+## v2.0.0 - 2026-12-02
 
 - 修正 FFmpeg 4.4 的 RTSP timeout 選項判斷，避免誤進入監聽模式造成連線失敗。
 - 將 Node API 與 ZLMediaKit HTTP/HTTPS 限制為本機監聽，透過 Nginx HTTPS 提供網頁與媒體。
 - 封鎖對外 ZLMediaKit 管理 API、禁止 API 改寫 FFmpeg 命令，並移除 Node 對整個專案的靜態檔案服務。
 - 破壞性變更：3000、9080、9443 不再接受遠端直連；部署需套用 README 的 Nginx 規則及安全 runtime config，既有遠端管理 API 呼叫需改走本機管理流程。
+- 攝影機設定的 Timelapse 分頁可逐台生成縮時，顯示排隊、生成、完成或失敗原因。
+- CCTV 可分開播放錄製回放與縮時；重新生成縮時失敗時會保留舊版 MP4。
+- 攝影機設定改用彈窗編輯，關閉後保留清單位置。RTSP H264 和 HEVC 共用重複檢查，RTMP 和 Timelapse 各自獨立。
+- 補上 WebSocket 的 `ws` 依賴，修正 FFmpeg 的 RTSP 相容性與縮時截圖的檔名比對。
+- 破壞性變更：移除 `GET /generateTimeLapse` 全部生成入口，改從 Config 逐台操作。縮時收集器移至 `7000` 埠，WebSocket 保持 `4000`。
 
 ## v1.1.14 - 2026-09-16
 

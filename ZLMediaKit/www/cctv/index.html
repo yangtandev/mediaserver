@@ -554,7 +554,8 @@
 				const replayBadge = cam.replay
 					? `<span class="badge ok">有回放</span>`
 					: '';
-				return `${replayBadge}${coverBadge}`;
+				const timelapseBadge = cam.timelapse ? '<span class="badge ok">有縮時</span>' : '';
+				return `${replayBadge}${timelapseBadge}${coverBadge}`;
 			}
 
 			function updateCameraStatus(id) {
@@ -654,6 +655,7 @@
 							<div class="choice-actions">
 								<button class="primary" onclick="startLive()">播放即時串流</button>
 								<button onclick="startReplay()" ${cam.replay ? '' : 'disabled'}>播放既有回放</button>
+								${cam.timelapse ? '<button onclick="startTimelapsePlayback()">播放縮時</button>' : ''}
 								<button class="danger" onclick="deleteReplay()" ${cam.replay ? '' : 'disabled'}>刪除回放</button>
 							</div>
 						</section>
@@ -664,8 +666,12 @@
 			function renderPlayer() {
 				const cam = state.selected;
 				const replay = state.mode === 'replay';
+				const timelapse = state.mode === 'timelapse';
 				const recording = state.mode === 'recording';
-				const controls = replay
+				const controls = timelapse
+					? `<button class="primary" onclick="startLive()">播放即時串流</button>
+						${cam.replay ? '<button onclick="startReplay()">播放既有回放</button>' : ''}`
+					: replay
 					? `
 						<button class="primary" onclick="startLive()">播放即時串流</button>
 						<button class="danger" onclick="deleteReplay()">刪除回放</button>
@@ -689,22 +695,28 @@
 							<button class="primary" onclick="startRecording()">開始錄制</button>
 							${cam.replay ? '<button onclick="startReplay()">播放既有回放</button>' : ''}
 						`;
-				const video = replay
-					? `<video class="replay-video" src="${assetUrl(cam.replay.path)}" controls autoplay loop muted playsinline></video>`
-					: `<div id="player"></div>`;
+				const video = timelapse
+					? `<video class="replay-video" src="${escapeHtml(assetUrl(cam.timelapse.path))}" controls autoplay muted playsinline aria-label="縮時影片" onerror="showTimelapsePlaybackError()"></video>`
+					: replay
+						? `<video class="replay-video" src="${assetUrl(cam.replay.path)}" controls autoplay loop muted playsinline></video>`
+						: `<div id="player"></div>`;
 
 				const currentPlayer = state.player;
 				const currentPlayerUrl = state.playerUrl;
 				const currentPlayerNode = document.getElementById('player');
 				document.getElementById('app').innerHTML = `
-					${renderTopbar(`${cam.name} / ${replay ? '回放' : recording ? '錄製中' : '即時串流'}`)}
+					${renderTopbar(`${cam.name} / ${timelapse ? '縮時' : replay ? '回放' : recording ? '錄製中' : '即時串流'}`)}
 					<main class="player-page">
 						<div class="video-shell">${video}</div>
-						<div class="controls">${controls}</div>
+						<div class="controls">
+							${controls}
+							${cam.timelapse && !recording && !timelapse ? '<button onclick="startTimelapsePlayback()">播放縮時</button>' : ''}
+							${timelapse ? '<div id="timelapse-playback-error" role="status"></div>' : ''}
+						</div>
 					</main>
 				`;
 
-				if (replay) {
+				if (replay || timelapse) {
 					destroyPlayer();
 				} else {
 					if (
@@ -786,7 +798,7 @@
 					enterRecording({ durationSec: 600 });
 					return;
 				}
-				if (state.selected.replay) {
+				if (state.selected.replay || state.selected.timelapse) {
 					state.view = 'choice';
 					render();
 					return;
@@ -833,6 +845,21 @@
 				state.recording = null;
 				state.notice = '';
 				render();
+			}
+
+			function startTimelapsePlayback() {
+				if (!state.selected?.timelapse) return;
+				stopSnapshotTimers();
+				clearInterval(state.timer);
+				state.view = 'player';
+				state.mode = 'timelapse';
+				state.notice = '';
+				render();
+			}
+
+			function showTimelapsePlaybackError() {
+				const status = document.getElementById('timelapse-playback-error');
+				if (status) status.textContent = '無法播放縮時影片';
 			}
 
 			async function renameCamera() {
