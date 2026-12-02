@@ -9,12 +9,15 @@ $HOME/mediaserver/install.sh
 ``` 
 pm2 start $HOME/mediaserver/rtsp-to-image.js --time && pm2 start $HOME/mediaserver/websocket-server.js --time && pm2 save
 ```
-- 需要縮時攝影功能，請執行以下代碼 (依賴 Frame Animation 功能):
+- 縮時攝影會複製 `rtsp-to-image.js` 產生的截圖。請先確認它已啟動且有產生截圖，再啟動 `collect-images.js`。
+```bash
+# 若 rtsp-to-image.js 尚未啟動，先執行下方第一行，等截圖產生後再執行第二行。
+pm2 start "$HOME/mediaserver/rtsp-to-image.js" --time
+pm2 start "$HOME/mediaserver/collect-images.js" --time && pm2 save
 ```
-pm2 start $HOME/mediaserver/collect-images.js --time && pm2 save
-```
-要手動觸發縮時影片的生成，請訪問以下網址 (這會為所有已設定的攝影機觸發生成):
-`http://localhost:4000/generateTimeLapse`
+縮時收集器 `collect-images.js` 使用 `7000` 埠，`websocket-server.js` 使用 `4000` 埠，兩者可同時啟動。
+開啟攝影機設定頁的 **Timelapse** 分頁，在已儲存的攝影機區塊點「生成縮時」。該區塊會顯示進度、完成或失敗原因。
+生成完成後，在 CCTV 點進同一台攝影機即可選擇「播放縮時」。每台可以同時保留一段錄製回放與一支縮時影片，重新生成只會更新縮時影片。
 ## 環境需求
 
 -   Git: Latest version

@@ -230,8 +230,48 @@
 		}
 
 		.editor {
-			margin-top: 16px;
-			padding: 16px;
+			position: fixed;
+			inset: 0;
+			width: min(680px, calc(100% - 32px));
+			max-height: calc(100% - 32px);
+			margin: auto;
+			padding: clamp(16px, 3vw, 24px);
+			color: var(--text);
+			overflow: auto;
+			box-shadow: 0 18px 60px rgba(22, 32, 42, 0.22);
+		}
+
+		.editor:modal {
+			overscroll-behavior: contain;
+		}
+
+		.editor[open] {
+			animation: editor-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+		}
+
+		.editor::backdrop {
+			overflow: hidden;
+			overscroll-behavior: contain;
+			background: rgba(22, 32, 42, 0.42);
+			animation: editor-backdrop-enter 220ms ease-out both;
+		}
+
+		@keyframes editor-enter {
+			from { opacity: 0; transform: translateY(12px) scale(0.98); }
+			to { opacity: 1; transform: translateY(0) scale(1); }
+		}
+
+		@keyframes editor-backdrop-enter {
+			from { opacity: 0; }
+			to { opacity: 1; }
+		}
+
+		.editor-error {
+			color: var(--danger);
+		}
+
+		.editor-error:empty {
+			margin: 0;
 		}
 
 		.editor h2 {
@@ -297,14 +337,21 @@
 </head>
 <body>
 	<div id="app"></div>
+	<dialog class="editor" id="cameraEditor" aria-labelledby="cameraEditorTitle"></dialog>
 
 	<script>
-		const API_BASE = 'http://localhost:3000';
+		const API_BASE =
+			location.protocol === 'https:'
+				? `${location.origin}/api`
+				: `http://${location.hostname || 'localhost'}:3000`;
+		const CONFIG_BASE_PATH = location.pathname.replace(/\/config(?:\/index\.html)?\/?$/, '');
+		const TIMELAPSE_GROUP = 'timelapseClientList';
+		const RTSP_STREAM_GROUPS = new Set(['h264RtspClientList', 'hevcRtspClientList']);
 		const GROUPS = [
 			{ key: 'h264RtspClientList', label: 'RTSP H264', listKey: 'rtspList', scheme: 'rtsp://' },
 			{ key: 'hevcRtspClientList', label: 'RTSP HEVC', listKey: 'rtspList', scheme: 'rtsp://' },
 			{ key: 'rtmpClientList', label: 'RTMP', listKey: 'rtmpList', scheme: 'rtmp://' },
-			{ key: 'timelapseClientList', label: 'Timelapse', listKey: 'rtspList', scheme: 'rtsp://' },
+			{ key: TIMELAPSE_GROUP, label: 'Timelapse', listKey: 'rtspList', scheme: 'rtsp://' },
 		];
 
 		const state = {
@@ -321,6 +368,11 @@
 			draft: null,
 			composingSearch: false,
 			searchTimer: null,
+			timelapseJobs: new Map(),
+			timelapseRequests: new Set(),
+			timelapsePolling: false,
+			timelapseRevision: 0,
+			timelapseStatusError: '',
 		};
 
 		function uid() {
@@ -399,7 +451,10 @@
 			let parsedUrl = null;
 			if (!row.clientName.trim()) issues.push('缺 client');
 			if (!row.url.trim()) issues.push('缺 URL');
-			if (row.url.trim() && !row.url.trim().startsWith(group.scheme)) {
+			if (
+				row.url.trim() &&
+				!row.url.trim().startsWith(group.scheme)
+			) {
 				issues.push(`需為 ${group.scheme}`);
 			}
 			try {
@@ -407,19 +462,33 @@
 			} catch (err) {
 				if (row.url.trim()) issues.push('URL 格式錯誤');
 			}
-			if (parsedUrl && group.scheme === 'rtsp://' && !parsedUrl.port) {
+			if (
+				parsedUrl &&
+				group.scheme === 'rtsp://' &&
+				!parsedUrl.port
+			) {
 				issues.push('RTSP 需填 port，例如 :554');
 			}
+			if (RTSP_STREAM_GROUPS.has(row.groupKey)) issues.push(...duplicateIssues(row));
+			return issues;
+		}
+
+		function duplicateIssues(row, rows = state.rows) {
+			const peers = rows.filter(item => item.id !== row.id &&
+				(RTSP_STREAM_GROUPS.has(row.groupKey)
+					? RTSP_STREAM_GROUPS.has(item.groupKey)
+					: item.groupKey === row.groupKey),
+			);
+			const url = row.url.trim();
+			const name = row.cameraName.trim();
+			const issues = [];
+			if (url && peers.some(item => item.url.trim() === url)) issues.push('URL 重複');
+			if (name && peers.some(item => item.cameraName.trim() === name)) issues.push('名稱重複');
 			return issues;
 		}
 
 		function duplicateWarnings(row) {
-			const sameUrl = state.rows.filter((item) => item.id !== row.id && row.url.trim() && item.url.trim() === row.url.trim());
-			const sameName = state.rows.filter((item) => item.id !== row.id && row.cameraName.trim() && item.cameraName.trim() === row.cameraName.trim());
-			const warnings = [];
-			if (sameUrl.length) warnings.push('URL 重複');
-			if (sameName.length) warnings.push('名稱重複');
-			return warnings;
+			return RTSP_STREAM_GROUPS.has(row.groupKey) ? [] : duplicateIssues(row);
 		}
 
 		function allIssues() {
@@ -433,7 +502,7 @@
 		}
 
 		async function loadConfig() {
-			const response = await fetch(`/config/config.json?v=${Date.now()}`);
+			const response = await fetch(`${CONFIG_BASE_PATH}/config/config.json?v=${Date.now()}`);
 			if (!response.ok) throw new Error('讀取 config.json 失敗');
 			state.config = await response.json();
 			state.rows = flattenConfig(state.config);
@@ -454,6 +523,106 @@
 			return text;
 		}
 
+		function savedTimelapseUrls() {
+			return new Set((state.config?.[TIMELAPSE_GROUP] || [])
+				.flatMap(client => client.rtspList || []));
+		}
+
+		function timelapseCardState(row, saved) {
+			const url = row.url.trim();
+			const job = state.timelapseJobs.get(url);
+			if (!saved.has(url)) return { disabled: true, message: '請先儲存設定' };
+			if (state.timelapseRequests.has(url)) return { disabled: true, message: '送出中' };
+			const busy = job?.status === 'running' || job?.status === 'queued';
+			if (state.timelapseStatusError && (!job || job.status === 'idle' || busy)) {
+				return { disabled: busy, message: state.timelapseStatusError };
+			}
+			if (job?.status === 'running') return { disabled: true, message: '生成中' };
+			if (job?.status === 'queued') return { disabled: true, message: '排隊中' };
+			if (job?.status === 'completed') return { disabled: false, message: '完成' };
+			if (job?.status === 'failed') return { disabled: false, message: `失敗：${job.error}` };
+			return { disabled: false, message: '' };
+		}
+
+		function updateTimelapseCards() {
+			if (state.active !== TIMELAPSE_GROUP) return;
+			const saved = savedTimelapseUrls();
+			for (const row of filteredRows()) {
+				const button = document.getElementById(`timelapse-button-${row.id}`);
+				const status = document.getElementById(`timelapse-status-${row.id}`);
+				if (!button || !status) continue;
+				const { disabled, message } = timelapseCardState(row, saved);
+				button.disabled = disabled;
+				if (status.textContent !== message) status.textContent = message;
+			}
+		}
+
+		async function timelapseRequest(action, body) {
+			const controller = new AbortController();
+			const timer = setTimeout(() => controller.abort(), 10000);
+			try {
+				const response = await fetch(`${API_BASE}/timelapse/${action}`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(body),
+					signal: controller.signal,
+				});
+				const data = await response.json().catch(() => null);
+				if (!response.ok || !data) throw new Error(data?.error || `服務回應異常（HTTP ${response.status}）`);
+				return data;
+			} catch (err) {
+				if (err.name === 'AbortError') throw new Error('縮時服務回應逾時');
+				if (err instanceof TypeError) throw new Error('無法連線至縮時服務');
+				throw err;
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+
+		async function refreshTimelapseStatus() {
+			if (state.active !== TIMELAPSE_GROUP || state.timelapsePolling) return;
+			const urls = [...savedTimelapseUrls()];
+			if (!urls.length) return;
+			const revision = state.timelapseRevision;
+			state.timelapsePolling = true;
+			try {
+				const jobs = await timelapseRequest('status', { urls });
+				if (revision !== state.timelapseRevision) return;
+				state.timelapseStatusError = '';
+				urls.forEach((url, index) => {
+					if (state.timelapseRequests.has(url)) return;
+					// Keep a failed request visible until retry or a new job is observed.
+					if (['idle', 'completed'].includes(jobs[index].status) && state.timelapseJobs.get(url)?.requestError) return;
+					state.timelapseJobs.set(url, jobs[index]);
+				});
+			} catch (err) {
+				state.timelapseStatusError = err.message;
+			} finally {
+				state.timelapsePolling = false;
+				updateTimelapseCards();
+			}
+		}
+
+		async function generateTimelapse(id) {
+			const row = state.rows.find(item => item.id === id && item.groupKey === TIMELAPSE_GROUP);
+			if (!row || timelapseCardState(row, savedTimelapseUrls()).disabled) return;
+			const url = row.url.trim();
+			state.timelapseRequests.add(url);
+			state.timelapseRevision += 1;
+			updateTimelapseCards();
+			try {
+				state.timelapseJobs.set(url, await timelapseRequest('generate', { url }));
+				state.timelapseStatusError = '';
+			} catch (err) {
+				state.timelapseJobs.set(url, { status: 'failed', error: err.message, requestError: true });
+			} finally {
+				state.timelapseRequests.delete(url);
+				state.timelapseRevision += 1;
+				updateTimelapseCards();
+				refreshTimelapseStatus();
+			}
+		}
+
 		function filteredRows() {
 			const keyword = state.search.trim().toLowerCase();
 			return state.rows.filter((row) => {
@@ -466,13 +635,42 @@
 			});
 		}
 
-		function selectRow(id) {
+		const editorDialog = document.getElementById('cameraEditor');
+		let editorTriggerId = '';
+
+		function openEditor(trigger) {
+			editorTriggerId = trigger?.id || '';
+			trigger?.focus({ preventScroll: true });
+			editorDialog.innerHTML = renderEditor();
+			editorDialog.scrollTop = 0;
+			editorDialog.showModal();
+		}
+
+		function renderAfterEditorChange() {
+			const scrollTop = window.scrollY;
+			const focusId = editorTriggerId;
+			closeEditor();
+			render();
+			const trigger = document.getElementById(focusId) || document.getElementById('addCamera');
+			trigger?.focus({ preventScroll: true });
+			if (window.scrollY !== scrollTop) window.scrollTo({ top: scrollTop, behavior: 'instant' });
+		}
+
+		editorDialog.addEventListener('close', () => {
+			if (!editorDialog.open) closeEditor();
+		});
+
+		function selectRow(id, trigger) {
 			const row = state.rows.find((item) => item.id === id);
 			if (!row) return;
 			state.selectedId = id;
-			state.draft = { ...row, extra: { ...(row.extra || {}) }, isNew: false };
+			state.draft = {
+				...row,
+				extra: { ...(row.extra || {}) },
+				isNew: false,
+			};
 			state.advanced = false;
-			render();
+			openEditor(trigger);
 		}
 
 		function updateField(id, field, value) {
@@ -480,7 +678,7 @@
 			state.draft[field] = value;
 		}
 
-		function addRow() {
+		function addRow(trigger) {
 			const group = getGroup(state.active);
 			state.draft = {
 				id: uid(),
@@ -493,16 +691,10 @@
 			};
 			state.selectedId = state.draft.id;
 			state.advanced = false;
-			render();
-			requestAnimationFrame(() => {
-				document.getElementById('cameraEditor')?.scrollIntoView({
-					behavior: 'smooth',
-					block: 'start',
-				});
-			});
+			openEditor(trigger);
 		}
 
-		function cloneRow(id) {
+		function cloneRow(id, trigger) {
 			const row = state.rows.find((item) => item.id === id);
 			if (!row) return;
 			state.draft = {
@@ -514,17 +706,18 @@
 			};
 			state.selectedId = state.draft.id;
 			state.advanced = false;
-			render();
+			openEditor(trigger);
 		}
 
 		function deleteRow(id) {
 			if (!confirm('刪除此 CAM？')) return;
 			state.rows = state.rows.filter((row) => row.id !== id);
 			if (state.selectedId === id) state.selectedId = '';
-			if (state.draft && state.draft.id === id) state.draft = null;
+			const editing = state.draft?.id === id;
 			state.dirty = true;
 			state.jsonText = JSON.stringify(buildConfig(), null, 4);
-			render();
+			if (editing) renderAfterEditorChange();
+			else render();
 		}
 
 		function switchTab(key) {
@@ -533,35 +726,39 @@
 			state.draft = null;
 			state.advanced = key === 'json';
 			render();
+			refreshTimelapseStatus();
 		}
 
 		function saveDraft() {
 			if (!state.draft) return;
 			const issues = validateRow(state.draft);
 			if (issues.length) {
-				setNotice(`請先修正：${issues[0]}`, true);
+				document.getElementById('cameraEditorError').textContent = `請先修正：${issues[0]}`;
 				return;
 			}
 
-			const row = { ...state.draft, extra: { ...(state.draft.extra || {}) } };
+			const row = {
+				...state.draft,
+				extra: { ...(state.draft.extra || {}) },
+			};
 			delete row.isNew;
-			const index = state.rows.findIndex((item) => item.id === row.id);
+			const index = state.rows.findIndex(
+				(item) => item.id === row.id,
+			);
 			if (index === -1) state.rows.unshift(row);
 			else state.rows[index] = row;
 
 			state.dirty = true;
 			state.jsonText = JSON.stringify(buildConfig(), null, 4);
-			state.selectedId = '';
-			state.draft = null;
 			state.notice = 'CAM 已套用，記得儲存設定';
 			state.error = '';
-			render();
+			renderAfterEditorChange();
 		}
 
 		function closeEditor() {
 			state.selectedId = '';
 			state.draft = null;
-			render();
+			if (editorDialog.open) editorDialog.close();
 		}
 
 		function renderSearchResults() {
@@ -594,7 +791,17 @@
 			let data;
 			try {
 				if (state.advanced) {
-					data = JSON.stringify(JSON.parse(state.jsonText), null, 4);
+					const config = JSON.parse(state.jsonText);
+					const rtspConfig = {};
+					for (const key of RTSP_STREAM_GROUPS) rtspConfig[key] = config[key];
+					const rows = flattenConfig(rtspConfig);
+					for (const row of rows) {
+						const issues = duplicateIssues(row, rows);
+						if (!issues.length) continue;
+						setNotice(`請先修正：${rowName(row)} ${issues.join('、')}`, true);
+						return;
+					}
+					data = JSON.stringify(config, null, 4);
 				} else {
 					if (state.draft) {
 						setNotice('請先按「儲存 CAM」或取消編輯', true);
@@ -615,7 +822,8 @@
 			setNotice('儲存中，系統會自動重啟');
 			try {
 				const result = await postJson('/updateConfig', { data });
-				if (result !== 'success') throw new Error(result || '更新失敗');
+				if (result !== 'success')
+					throw new Error(result || '更新失敗');
 				state.config = JSON.parse(data);
 				state.rows = flattenConfig(state.config);
 				state.jsonText = JSON.stringify(state.config, null, 4);
@@ -641,7 +849,7 @@
 		}
 
 		function openCctv() {
-			window.location.href = '../cctv/';
+			window.location.href = `${CONFIG_BASE_PATH}/cctv/`;
 		}
 
 		function renderSummary() {
@@ -663,29 +871,38 @@
 
 		function renderCards() {
 			const rows = filteredRows();
-			if (!rows.length) return '<div class="empty">沒有符合條件的 CAM</div>';
-			return `<div class="grid">${rows.map((row) => {
-				const issues = validateRow(row);
-				const warnings = duplicateWarnings(row);
-				return `
-					<div class="card ${issues.length ? 'invalid' : ''}">
-						<div class="card-head">
-							<div>
-								<div class="name">${escapeHtml(rowName(row))}</div>
-								<div class="meta">${escapeHtml(row.clientName || '未設定 client')} · ${escapeHtml(urlHost(row.url))}</div>
-							</div>
-							<span class="badge ${issues.length ? 'warn' : 'ok'}">${issues.length ? issues[0] : '可儲存'}</span>
+			const saved = savedTimelapseUrls();
+			if (!rows.length)
+				return '<div class="empty">沒有符合條件的 CAM</div>';
+			return `<div class="grid">${rows
+				.map((row) => {
+					const issues = validateRow(row);
+					const warnings = duplicateWarnings(row);
+					const timelapse = row.groupKey === TIMELAPSE_GROUP
+						? timelapseCardState(row, saved)
+						: null;
+					return `
+				<div class="card ${issues.length ? 'invalid' : ''}">
+					<div class="card-head">
+						<div>
+							<div class="name">${escapeHtml(rowName(row))}</div>
+							<div class="meta">${escapeHtml(row.clientName || '未設定 client')} · ${escapeHtml(urlHost(row.url))}</div>
 						</div>
-						<div class="url" title="${escapeHtml(row.url)}">${escapeHtml(row.url || '未設定 URL')}</div>
-						${warnings.length ? `<div class="meta">${escapeHtml(warnings.join('、'))}</div>` : ''}
-						<div class="card-actions">
-							<button onclick="selectRow('${row.id}')">編輯</button>
-							<button onclick="cloneRow('${row.id}')">複製</button>
-							<button class="danger" onclick="deleteRow('${row.id}')">刪除</button>
-						</div>
+						<span class="badge ${issues.length ? 'warn' : 'ok'}">${issues.length ? issues[0] : '可儲存'}</span>
 					</div>
-				`;
-			}).join('')}</div>`;
+					<div class="url" title="${escapeHtml(row.url)}">${escapeHtml(row.url || '未設定 URL')}</div>
+					${warnings.length ? `<div class="meta">${escapeHtml(warnings.join('、'))}</div>` : ''}
+					<div class="card-actions">
+						<button id="edit-${row.id}" onclick="selectRow('${row.id}', this)">編輯</button>
+						<button id="clone-${row.id}" onclick="cloneRow('${row.id}', this)">複製</button>
+						<button class="danger" onclick="deleteRow('${row.id}')">刪除</button>
+						${timelapse ? `<button type="button" id="timelapse-button-${row.id}" onclick="generateTimelapse('${row.id}')" ${timelapse.disabled ? 'disabled' : ''}>生成縮時</button>` : ''}
+					</div>
+					${timelapse ? `<div class="meta" id="timelapse-status-${row.id}" role="status">${escapeHtml(timelapse.message)}</div>` : ''}
+				</div>
+			`;
+				})
+				.join('')}</div>`;
 		}
 
 		function renderEditor() {
@@ -693,42 +910,40 @@
 			if (!row || state.advanced) return '';
 			const issues = validateRow(row).concat(duplicateWarnings(row));
 			return `
-				<div class="editor" id="cameraEditor">
-					<h2>${row.isNew ? '新增 CAM' : '編輯 CAM'}</h2>
-					<div class="form-grid">
-						<div class="field">
-							<label>攝影機名稱</label>
-							<input value="${escapeHtml(row.cameraName)}" onchange="updateField('${row.id}', 'cameraName', this.value)" placeholder="例如：大門">
-						</div>
-						<div class="field">
-							<label>Client 名稱</label>
-							<input value="${escapeHtml(row.clientName)}" onchange="updateField('${row.id}', 'clientName', this.value)" placeholder="例如：gini">
-						</div>
-						<div class="field">
-							<label>串流類型</label>
-							<select onchange="updateField('${row.id}', 'groupKey', this.value)">
-								${GROUPS.map((group) => `<option value="${group.key}" ${row.groupKey === group.key ? 'selected' : ''}>${group.label}</option>`).join('')}
-							</select>
-						</div>
-						<div class="field">
-							<label>主機</label>
-							<input value="${escapeHtml(urlHost(row.url))}" disabled>
-						</div>
-						<div class="field full">
-							<label>串流 URL</label>
-							<input value="${escapeHtml(row.url)}" onchange="updateField('${row.id}', 'url', this.value)" placeholder="${getGroup(row.groupKey).scheme}">
-						</div>
-					</div>
-					<div class="form-actions">
-						<div class="help">${issues.length ? escapeHtml(issues.join('、')) : '此 CAM 可儲存'}</div>
-						<div class="actions">
-							<button onclick="closeEditor()">取消</button>
-							${row.isNew ? '' : `<button class="danger" onclick="deleteRow('${row.id}')">刪除</button>`}
-							<button class="primary" onclick="saveDraft()">儲存 CAM</button>
-						</div>
-					</div>
+			<h2 id="cameraEditorTitle" tabindex="-1" autofocus>${row.isNew ? '新增 CAM' : '編輯 CAM'}</h2>
+			<div class="form-grid">
+				<div class="field">
+					<label for="editorCameraName">攝影機名稱</label>
+					<input id="editorCameraName" value="${escapeHtml(row.cameraName)}" onchange="updateField('${row.id}', 'cameraName', this.value)" placeholder="例如：大門">
 				</div>
-			`;
+				<div class="field">
+					<label for="editorClientName">Client 名稱</label>
+					<input id="editorClientName" value="${escapeHtml(row.clientName)}" onchange="updateField('${row.id}', 'clientName', this.value)" placeholder="例如：gini">
+				</div>
+				<div class="field">
+					<label for="editorGroup">串流類型</label>
+					<select id="editorGroup" onchange="updateField('${row.id}', 'groupKey', this.value)">
+						${GROUPS.map((group) => `<option value="${group.key}" ${row.groupKey === group.key ? 'selected' : ''}>${group.label}</option>`).join('')}
+					</select>
+				</div>
+				<div class="field">
+					<label for="editorHost">主機</label>
+					<input id="editorHost" value="${escapeHtml(urlHost(row.url))}" disabled>
+				</div>
+				<div class="field full">
+					<label for="editorUrl">串流 URL</label>
+					<input id="editorUrl" value="${escapeHtml(row.url)}" onchange="updateField('${row.id}', 'url', this.value)" placeholder="${getGroup(row.groupKey).scheme}">
+				</div>
+			</div>
+			<p class="editor-error" id="cameraEditorError" role="alert"></p>				<div class="form-actions">
+				<div class="help">${issues.length ? escapeHtml(issues.join('、')) : '此 CAM 可儲存'}</div>
+				<div class="actions">
+					<button onclick="closeEditor()">取消</button>
+					${row.isNew ? '' : `<button class="danger" onclick="deleteRow('${row.id}')">刪除</button>`}
+					<button class="primary" onclick="saveDraft()">儲存 CAM</button>
+				</div>
+			</div>
+		`;
 		}
 
 		function renderAdvanced() {
@@ -742,41 +957,50 @@
 		}
 
 		function render() {
-			const activeId = document.activeElement ? document.activeElement.id : '';
+			if (!state.draft && editorDialog.open) editorDialog.close();
+			const activeId = document.activeElement
+				? document.activeElement.id
+				: '';
 			document.getElementById('app').innerHTML = `
-				<div class="shell">
-					<div class="topbar">
-						<div>
-							<h1>攝影機設定</h1>
-							<div class="help">表單編輯後會寫入 config.json，並沿用 mediaserver 自動重啟流程。</div>
-						</div>
-						<div class="actions">
-							<button onclick="openCctv()">去監看</button>
-							<button onclick="forceReloadSystem()">重啟服務</button>
-							<button class="primary" onclick="saveConfig()">儲存設定</button>
-						</div>
+			<div class="shell">
+				<div class="topbar">
+					<div>
+						<h1>攝影機設定</h1>
+						<div class="help">表單編輯後會寫入 config.json，並沿用 mediaserver 自動重啟流程。</div>
 					</div>
-					${renderSummary()}
-					<div class="tabs">
-						${GROUPS.map((group) => `<button class="tab ${state.active === group.key && !state.advanced ? 'active' : ''}" onclick="switchTab('${group.key}')">${group.label}</button>`).join('')}
-						<button class="tab ${state.advanced ? 'active' : ''}" onclick="switchTab('json')">進階 JSON</button>
+					<div class="actions">
+						<button onclick="openCctv()">去監看</button>
+						<button onclick="forceReloadSystem()">重啟服務</button>
+						<button class="primary" onclick="saveConfig()">儲存設定</button>
 					</div>
-					${state.advanced ? '' : `
-						<div class="toolbar">
-							<input id="searchBox" value="${escapeHtml(state.search)}" oncompositionstart="state.composingSearch = true" oncompositionend="finishSearch(this)" oninput="updateSearch(this.value, event)" onkeyup="updateSearch(this.value, event)" placeholder="搜尋名稱、client、URL、IP">
-							<button class="primary" onclick="addRow()">新增 CAM</button>
-						</div>
-						<div id="cardList">${renderCards()}</div>
-						${renderEditor()}
-					`}
-					${renderAdvanced()}
 				</div>
-			`;
+				${renderSummary()}
+				<div class="tabs">
+					${GROUPS.map((group) => `<button class="tab ${state.active === group.key && !state.advanced ? 'active' : ''}" onclick="switchTab('${group.key}')">${group.label}</button>`).join('')}
+					<button class="tab ${state.advanced ? 'active' : ''}" onclick="switchTab('json')">進階 JSON</button>
+				</div>
+				${
+					state.advanced
+						? ''
+						: `
+					<div class="toolbar">
+						<input id="searchBox" value="${escapeHtml(state.search)}" oncompositionstart="state.composingSearch = true" oncompositionend="finishSearch(this)" oninput="updateSearch(this.value, event)" onkeyup="updateSearch(this.value, event)" placeholder="搜尋名稱、client、URL、IP">
+						<button class="primary" id="addCamera" onclick="addRow(this)">新增 CAM</button>
+					</div>
+					<div id="cardList">${renderCards()}</div>
+				`
+				}
+				${renderAdvanced()}
+			</div>
+		`;
 			if (activeId === 'searchBox') {
 				const searchBox = document.getElementById('searchBox');
 				if (searchBox) {
 					searchBox.focus();
-					searchBox.setSelectionRange(searchBox.value.length, searchBox.value.length);
+					searchBox.setSelectionRange(
+						searchBox.value.length,
+						searchBox.value.length,
+					);
 				}
 			}
 		}
@@ -792,6 +1016,7 @@
 			}
 		})();
 
+		setInterval(refreshTimelapseStatus, 3000);
 		window.state = state;
 		window.render = render;
 		window.selectRow = selectRow;

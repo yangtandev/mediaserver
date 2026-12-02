@@ -1,137 +1,158 @@
-const FS = require('fs-extra');
-const { execSync } = require('child_process');
-const TIME_LAPSE_PATH = `./ZLMediaKit/release/linux/Debug/www/time-lapse`;
-const CONFIG_PATH = `./ZLMediaKit/release/linux/Debug/www/config/config.json`;
-const FFMPEG = require('fluent-ffmpeg');
-FFMPEG.setFfmpegPath(`/usr/local/bin/ffmpeg`);
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
 
-function isQsvSupported() {
+const FFMPEG_PATH = '/usr/local/bin/ffmpeg';
+const jobs = new Map();
+let queue = Promise.resolve();
+let pending = 0;
+let activeProcess;
+let stopping = false;
+
+function timelapseCameraKey(rtsp) {
     try {
-        execSync("ffmpeg -decoders | grep 'qsv'", { stdio: 'pipe' });
-        console.log('[INFO] QSV hardware acceleration is available.');
-        return true;
-    } catch (error) {
-        console.log('[WARN] QSV hardware acceleration not found. Falling back to software decoding.');
-        return false;
+        const url = new URL(rtsp);
+        if (url.protocol !== 'rtsp:' || !url.host) return null;
+        return JSON.stringify([url.host.toLowerCase(), url.pathname || '/', url.search]);
+    } catch {
+        return null;
     }
 }
 
-const IS_QSV_SUPPORTED = isQsvSupported();
-const COLLECTION_COMMANDS = {};
-let CONFIG = {};
-
-/*
-    Make a time-lapse film of all the photos in the collection.
-*/
-function generateTimeLapse(rtsp, useHwAccel = false) {
-	const ip = rtsp.split('@').pop();
-	const id = ip.match(/\d+/g).join('');
-	const imagePath = `${TIME_LAPSE_PATH}/backup/image/${ip}`;
-	let videoPath = `${TIME_LAPSE_PATH}/backup`;
-
-	for (let path of ['video', ip, 'collection']) {
-		videoPath += `/${path}`;
-		if (!FS.existsSync(videoPath)) {
-			FS.mkdirSync(videoPath, { recursive: true });
-		}
-	}
-
-	const input = `${imagePath}/collection/*.jpg`;
-	const converting = `${videoPath}/converting... please wait.mp4`;
-	const output = `${videoPath}/${id}.mp4`;
-	const framesPerSecond = CONFIG.framesPerSecond;
-
-	if (COLLECTION_COMMANDS.hasOwnProperty(id)) {
-		console.log(`[INFO] Time-lapse generation for ${id} is already running.`);
-		return;
-	}
-
-	const command = FFMPEG(input)
-		.addInputOption('-r', framesPerSecond, '-pattern_type', 'glob')
-		.addOutputOption('-s', 'hd1080', '-shortest', '-b:v', '2M')
-		.on('start', function (cmd) {
-			console.log(`[INFO] Started time-lapse generation for ${id}: ${cmd}`);
-		})
-		.on('error', function (err, stdout, stderr) {
-			console.error(`[ERROR] Time-lapse generation for ${id} failed:`, err.message);
-			delete COLLECTION_COMMANDS[id];
-			// Clean up temp file on error
-			FS.unlink(converting, () => {});
-
-			if (useHwAccel) {
-				console.log(`[INFO] Time-lapse generation for ${id} with HW acceleration failed. Retrying with software.`);
-				generateTimeLapse(rtsp, false); // Retry with software
-			}
-		})
-		.on('end', function () {
-			console.log(`[INFO] Time-lapse generation for ${id} finished successfully.`);
-			delete COLLECTION_COMMANDS[id];
-			FS.move(converting, output, { overwrite: true }, (err) => {
-				if (err) return console.error(`[ERROR] Failed to move video for ${id}:`, err);
-				console.log(`[INFO] Successfully created time-lapse video for ${id} at ${output}`);
-			});
-		})
-		.save(converting);
-
-	if (useHwAccel) {
-		command.videoCodec('h264_qsv');
-	}
-
-	COLLECTION_COMMANDS[id] = command;
+function rtspAuthority(url) {
+    return url.match(/^rtsp:\/\/([^/?#]+)/i)?.[1].split('@').pop() || '';
 }
 
-/*
-    Set rtsp list related variables.
-*/
-function setRtspList() {
-	const source = JSON.parse(FS.readFileSync(CONFIG_PATH, 'utf8'));
-	CONFIG = JSON.parse(JSON.stringify(source));
+function timelapsePaths(rtsp, root) {
+    if (!timelapseCameraKey(rtsp)) return null;
 
-	if (CONFIG.timelapseClientList.length > 0) {
-		CONFIG.allRtspList = CONFIG.timelapseClientList
-			.map((clinet) => clinet.rtspList)
-			.reduce((prev, curr) => prev.concat(curr));
-	} else {
-		CONFIG.allRtspList = [];
-	}
+    // Keep the existing collection and MP4 names so installed systems retain their data.
+    const legacyName = rtsp.split('@').pop();
+    const parts = legacyName.split('/').filter(Boolean);
+    const id = legacyName.match(/\d+/g)?.join('');
+    if (!id || parts.some(part => part === '.' || part === '..' || /[\\\x00-\x1f\x7f]/.test(part))) {
+        return null;
+    }
+
+    const cameraPath = parts.join('/');
+    const videoParts = ['backup', 'video', ...parts, 'collection', `${id}.mp4`];
+    return {
+        cameraPath,
+        imageId: rtspAuthority(rtsp).match(/\d+/g)?.join(''),
+        images: path.resolve(root, 'backup', 'image', cameraPath, 'collection'),
+        output: path.resolve(root, ...videoParts),
+        publicPath: ['time-lapse', ...videoParts].map(encodeURIComponent).join('/'),
+    };
 }
 
-/*
-    Run all necessary processes.
-*/
-(() => {
-	console.log(`Starting to generate timelapse, please wait...`);
-	setRtspList();
-
-	if (CONFIG.allRtspList.length > 0) {
-		for (const rtsp of CONFIG.allRtspList) {
-			generateTimeLapse(rtsp, IS_QSV_SUPPORTED);
-		}
-	}
-})();
-
-function cleanupAndExit() {
-	console.log(
-		'Received exit signal. Gracefully cleaning up all running ffmpeg processes...'
-	);
-	const running_processes = Object.keys(COLLECTION_COMMANDS);
-	if (running_processes.length === 0) {
-		console.log('No ffmpeg processes to kill.');
-		return process.exit(0);
-	}
-
-	running_processes.forEach((id) => {
-		const cmd = COLLECTION_COMMANDS[id];
-		if (cmd) {
-			console.log(`Stopping ffmpeg process for ${id}...`);
-			cmd.removeAllListeners();
-			cmd.kill('SIGTERM'); 
-			delete COLLECTION_COMMANDS[id];
-		}
-	});
-
-	setTimeout(() => process.exit(0), 500);
+function timelapseVideo(paths) {
+    if (!paths) return null;
+    let stat;
+    try {
+        stat = fs.statSync(paths.output, { throwIfNoEntry: false });
+    } catch {
+        // An unreadable time-lapse must not prevent CCTV from listing its recordings.
+        return null;
+    }
+    if (!stat?.isFile() || stat.size === 0) return null;
+    return {
+        path: `${paths.publicPath}?t=${stat.mtimeMs}`,
+        updatedAt: stat.mtime.toISOString(),
+    };
 }
 
-process.on('SIGINT', cleanupAndExit);
-process.on('SIGTERM', cleanupAndExit);
+function timelapseStatus(paths) {
+    if (!paths) return { status: 'failed', error: '攝影機 RTSP 格式不支援縮時' };
+    const job = jobs.get(paths.output);
+    if (job) return job;
+    return { status: timelapseVideo(paths) ? 'completed' : 'idle' };
+}
+
+function failureReason(err, stderr) {
+    if (err.killed) return '轉檔已中止或逾時';
+    if (err.code === 'ENOENT' && err.path === FFMPEG_PATH) return '找不到 FFmpeg';
+    if (err.code === 'ENOSPC' || /No space left on device/i.test(stderr)) return '磁碟空間不足';
+    if (err.code === 'EACCES' || err.code === 'EPERM' || /Permission denied/i.test(stderr)) return '無法讀寫縮時檔案，請檢查目錄權限';
+    if (/Invalid data|error decoding|Could not find codec parameters/i.test(stderr)) return 'FFmpeg 無法讀取截圖，請檢查 JPG 是否損毀';
+    return 'FFmpeg 轉檔或影片寫入失敗，請查看 mediaserver 日誌';
+}
+
+async function encode(paths, fps, job) {
+    let tempDir;
+    try {
+        if (!Number.isFinite(fps) || fps <= 0) {
+            throw new Error('framesPerSecond 須為正數');
+        }
+        if (!fs.existsSync(paths.images) || !fs.readdirSync(paths.images, { withFileTypes: true })
+            .some(entry => entry.isFile() && entry.name.endsWith('.jpg'))) {
+            throw new Error('尚未收集到截圖');
+        }
+
+        const dir = path.dirname(paths.output);
+        fs.mkdirSync(dir, { recursive: true });
+        tempDir = fs.mkdtempSync(path.join(dir, '.encoding-'));
+        const temporary = path.join(tempDir, 'video.mp4');
+
+        await new Promise((resolve, reject) => {
+            const args = [
+                '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
+                '-framerate', String(Math.min(fps, 60)), '-pattern_type', 'glob',
+                '-threads', '1', '-i', '*.jpg',
+                '-filter_threads', '2', '-vf', 'scale=1920:1080:out_range=tv,setsar=1',
+                '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-threads', '2',
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart', temporary,
+            ];
+            activeProcess = execFile(FFMPEG_PATH, args, {
+                cwd: paths.images,
+                timeout: 60 * 60 * 1000,
+                killSignal: 'SIGKILL',
+            }, (err, stdout, stderr) => {
+                activeProcess = null;
+                if (!err) return resolve();
+                console.error('[ERROR] Time-lapse FFmpeg:', stderr || err.message);
+                reject(new Error(failureReason(err, stderr)));
+            });
+        });
+
+        if (!fs.statSync(temporary).size) throw new Error('FFmpeg 未產生可播放的影片');
+        fs.renameSync(temporary, paths.output);
+        job.status = 'completed';
+    } catch (err) {
+        job.status = 'failed';
+        job.error = err.code ? failureReason(err, '') : err.message;
+        if (err.code) console.error('[ERROR] Time-lapse file operation:', err.message);
+    } finally {
+        if (tempDir) {
+            try {
+                fs.rmSync(tempDir, { recursive: true, force: true });
+            } catch (err) {
+                console.warn('[WARN] Could not clean time-lapse temporary files:', err.message);
+            }
+        }
+    }
+}
+
+function startTimelapse(paths, fps) {
+    if (!paths) return timelapseStatus(paths);
+    if (stopping) return { status: 'failed', error: '服務正在重新啟動' };
+    const existing = jobs.get(paths.output);
+    if (existing?.status === 'running' || existing?.status === 'queued') return existing;
+
+    // Use one encoder at a time to leave resources for live recording.
+    const job = { status: pending ? 'queued' : 'running' };
+    jobs.set(paths.output, job);
+    pending += 1;
+    queue = queue.then(async () => {
+        job.status = 'running';
+        if (!stopping) await encode(paths, Number(fps), job);
+        pending -= 1;
+    });
+    return job;
+}
+
+function stopTimelapse() {
+    stopping = true;
+    activeProcess?.kill('SIGKILL');
+}
+
+module.exports = { rtspAuthority, timelapseCameraKey, timelapsePaths, timelapseVideo, timelapseStatus, startTimelapse, stopTimelapse };
