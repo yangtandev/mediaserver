@@ -150,9 +150,23 @@ function startTimelapse(paths, fps) {
     return job;
 }
 
+function removeTimelapse(paths, expectedPath) {
+    const job = jobs.get(paths.output);
+    if (job?.status === 'running' || job?.status === 'queued') return 'busy';
+
+    const video = timelapseVideo(paths);
+    if (!video) return 'missing';
+    if (video.path !== expectedPath) return 'changed';
+
+    // The caller supplies a version to compare. Only the configured MP4 is removed.
+    fs.unlinkSync(paths.output);
+    jobs.delete(paths.output);
+    return 'deleted';
+}
+
 function stopTimelapse() {
     stopping = true;
     activeProcess?.kill('SIGKILL');
 }
 
-module.exports = { rtspAuthority, timelapseCameraKey, timelapsePaths, timelapseVideo, timelapseStatus, startTimelapse, stopTimelapse };
+module.exports = { rtspAuthority, timelapseCameraKey, timelapsePaths, timelapseVideo, timelapseStatus, startTimelapse, removeTimelapse, stopTimelapse };
