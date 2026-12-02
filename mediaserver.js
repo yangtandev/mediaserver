@@ -6,7 +6,7 @@ const EXPRESS = require('express');
 const CORS = require('cors');
 const {
 	rtspAuthority, timelapseCameraKey, timelapsePaths, timelapseVideo,
-	timelapseStatus, startTimelapse, stopTimelapse,
+	timelapseStatus, startTimelapse, removeTimelapse, stopTimelapse,
 } = require('./generate-time-lapse');
 const APP = EXPRESS();
 const SERVER = HTTP.createServer(APP);
@@ -302,8 +302,9 @@ function buildCctvCameras() {
 	for (const url of configuredTimelapseUrls()) {
 		const key = timelapseCameraKey(url);
 		if (!key || timelapseVideos.has(key)) continue;
-		const video = timelapseVideo(timelapsePaths(url, TIMELAPSE_PATH));
-		if (video) timelapseVideos.set(key, video);
+		const files = timelapsePaths(url, TIMELAPSE_PATH);
+		const video = timelapseVideo(files);
+		if (video) timelapseVideos.set(key, { video, files });
 	}
 
 	CCTV_CLIENT_GROUPS.forEach(({ key, type }) => {
@@ -318,6 +319,7 @@ function buildCctvCameras() {
 				const coverPath = PATH.join(dir, 'cover.jpg');
 				const zlmRtspUrl = `rtsp://127.0.0.1:9554/live/${id}`;
 				const metaPath = PATH.join(dir, 'replay.json');
+				const timelapse = type === 'rtmp' ? null : timelapseVideos.get(timelapseCameraKey(url));
 				let replayMeta = null;
 
 				if (FS.existsSync(metaPath)) {
@@ -338,7 +340,8 @@ function buildCctvCameras() {
 					livePath: `live/${id}.live.flv`,
 					cover: fileInfo(coverPath, `cctv/data/${id}/cover.jpg`),
 					replay: fileInfo(replayPath, `cctv/data/${id}/replay.mp4`),
-					timelapse: type === 'rtmp' ? null : timelapseVideos.get(timelapseCameraKey(url)) || null,
+					timelapse: timelapse?.video || null,
+					timelapseFiles: timelapse?.files,
 					replayMeta,
 					recording: Boolean(CCTV_RECORD_COMMANDS[id]),
 					sourceUrl: url,
@@ -353,7 +356,7 @@ function buildCctvCameras() {
 }
 
 function publicCamera(camera) {
-	const { sourceUrl, recordUrl, snapshotUrl, ...safeCamera } = camera;
+	const { sourceUrl, recordUrl, snapshotUrl, timelapseFiles, ...safeCamera } = camera;
 	return safeCamera;
 }
 
@@ -967,6 +970,27 @@ APP.delete('/cctv/cameras/:id/replay', (req, res) => {
 	FS.rmSync(PATH.join(dir, 'replay.mp4'), { force: true });
 	FS.rmSync(PATH.join(dir, 'replay.json'), { force: true });
 	res.json(publicCamera(findCctvCamera(camera.id)));
+});
+
+APP.delete('/cctv/cameras/:id/timelapse', (req, res) => {
+	const expectedPath = req.body?.path;
+	if (typeof expectedPath !== 'string' || !expectedPath) {
+		return res.status(400).json({ error: '缺少要刪除的縮時影片版本' });
+	}
+
+	const camera = findCctvCamera(req.params.id);
+	if (!camera?.timelapseFiles) return res.status(404).json({ error: '找不到這台攝影機的縮時影片' });
+
+	try {
+		const result = removeTimelapse(camera.timelapseFiles, expectedPath);
+		if (result === 'busy') return res.status(409).json({ error: '這部縮時影片正在重新生成，請等完成後再試' });
+		if (result === 'changed') return res.status(409).json({ error: '縮時影片已更新，請重新開啟影片後再試' });
+		if (result === 'missing') return res.status(404).json({ error: '找不到這部縮時影片' });
+		res.json(publicCamera(findCctvCamera(camera.id)));
+	} catch (err) {
+		console.error('[ERROR] Failed to delete time-lapse:', err);
+		res.status(500).json({ error: '無法刪除這部縮時影片' });
+	}
 });
 
 APP.get('/forceReloadSystem', (req, res) => {

@@ -222,6 +222,19 @@
 				padding: 18px;
 			}
 
+			.delete-timelapse-dialog {
+				width: min(420px, calc(100% - 32px));
+				margin: auto;
+				color: inherit;
+				overscroll-behavior: contain;
+			}
+
+			.delete-timelapse-dialog::backdrop {
+				background: rgba(0, 0, 0, 0.55);
+				overflow: hidden;
+				overscroll-behavior: contain;
+			}
+
 			.choice-title {
 				margin: 0 0 6px;
 				font-size: 22px;
@@ -323,6 +336,14 @@
 	</head>
 	<body>
 		<div id="app"></div>
+		<dialog id="deleteTimelapseDialog" class="choice-panel delete-timelapse-dialog" aria-labelledby="deleteTimelapseTitle" aria-describedby="deleteTimelapseDescription">
+			<h2 class="choice-title" id="deleteTimelapseTitle">刪除這部縮時影片？</h2>
+			<p id="deleteTimelapseDescription"></p>
+			<form method="dialog" class="choice-actions">
+				<button type="submit" value="cancel" autofocus>取消</button>
+				<button type="submit" value="delete" class="danger">確認刪除</button>
+			</form>
+		</dialog>
 
 		<script>
 			const API_BASE =
@@ -346,6 +367,7 @@
 				timer: null,
 				cameraPollTimer: null,
 				lastRecordPoll: 0,
+				deletingTimelapse: false,
 				notice: '',
 				snapshotTimers: new Map(),
 				snapshotRunningIds: new Set(),
@@ -643,6 +665,10 @@
 				`;
 			}
 
+			function renderDeleteTimelapse(cam) {
+				return `<button type="button" class="danger" data-timelapse-path="${escapeHtml(cam.timelapse.path)}" onclick="deleteTimelapse(this)">刪除縮時</button>`;
+			}
+
 			function renderChoice() {
 				destroyPlayer();
 				const cam = state.selected;
@@ -655,7 +681,7 @@
 							<div class="choice-actions">
 								<button class="primary" onclick="startLive()">播放即時串流</button>
 								<button onclick="startReplay()" ${cam.replay ? '' : 'disabled'}>播放既有回放</button>
-								${cam.timelapse ? '<button onclick="startTimelapsePlayback()">播放縮時</button>' : ''}
+								${cam.timelapse ? `<button onclick="startTimelapsePlayback()">播放縮時</button>${renderDeleteTimelapse(cam)}` : ''}
 								<button class="danger" onclick="deleteReplay()" ${cam.replay ? '' : 'disabled'}>刪除回放</button>
 							</div>
 						</section>
@@ -711,7 +737,7 @@
 						<div class="controls">
 							${controls}
 							${cam.timelapse && !recording && !timelapse ? '<button onclick="startTimelapsePlayback()">播放縮時</button>' : ''}
-							${timelapse ? '<div id="timelapse-playback-error" role="status"></div>' : ''}
+							${timelapse ? `${renderDeleteTimelapse(cam)}<div id="timelapse-playback-error" role="status"></div>` : ''}
 						</div>
 					</main>
 				`;
@@ -1056,6 +1082,44 @@
 				} catch (err) {
 					state.notice = err.message;
 					render();
+				}
+			}
+
+			async function deleteTimelapse(button) {
+				const camera = state.selected;
+				const path = button.dataset.timelapsePath;
+				if (!camera || !path || state.deletingTimelapse) return;
+
+				const dialog = document.getElementById('deleteTimelapseDialog');
+				document.getElementById('deleteTimelapseDescription').textContent =
+					`將刪除「${camera.name}」目前選取的縮時影片，錄製回放和截圖會保留。`;
+				dialog.returnValue = '';
+				state.deletingTimelapse = true;
+				try {
+					const confirmed = new Promise(resolve => dialog.addEventListener(
+						'close', () => resolve(dialog.returnValue === 'delete'), { once: true },
+					));
+					dialog.showModal();
+					if (!await confirmed) return;
+
+					const updated = await api(`/cameras/${encodeURIComponent(camera.id)}/timelapse`, {
+						method: 'DELETE',
+						body: JSON.stringify({ path }),
+					});
+					mergeCamera(updated);
+					if (state.selected?.id !== camera.id) return;
+					state.notice = '縮時影片已刪除';
+					if (state.mode === 'timelapse') {
+						state.mode = 'live';
+						state.view = 'choice';
+					}
+					render();
+				} catch (err) {
+					if (state.selected?.id !== camera.id) return;
+					const notice = document.querySelector('.topbar .notice');
+					if (notice) notice.textContent = err.message;
+				} finally {
+					state.deletingTimelapse = false;
 				}
 			}
 
